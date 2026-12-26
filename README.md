@@ -51,6 +51,10 @@ Other failure behaviour baked in:
 
 All configuration is by environment variable: `BIND_HOST`, `BIND_PORT`, `GEMINI_COOKIE_FILE`, `GEMINI_FULL_COOKIE_FILE`, `GEMINI_COOKIE_PATH`, `API_KEY_FILE`, `TLS_CERT`, `TLS_KEY`. See `.env.example` and `docker-compose.example.yml`.
 
+## Current library state (December 2026)
+
+The released gemini_webapi 2.1.1 still uses the old StreamGenerate transport, which stalls on the heavier web models since Google moved them to a WebChannel processSession transport in November 2026 (upstream issue #374). This repo therefore pins the library to the open migration PR branch (luuquangvu/Gemini-API, PR #387, commit 7b66c540), which implements processSession. In our testing that branch restored fast chat sessions on the heavier models and fixed full-size image saving. The branch also needs its BotGuard attestation sidecar, so the Docker image now includes Node.js and headless Chromium. When a fixed release lands on PyPI, the pin in requirements.txt should go back to the released version.
+
 ## Honest limitations
 
 - This project depends entirely on [gemini_webapi](https://github.com/HanaokaYuzu/Gemini-API). If Google changes the web interface, the library breaks first and this server breaks with it, until the library is fixed.

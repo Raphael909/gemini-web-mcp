@@ -1,10 +1,12 @@
 """Gemini web MCP server: wraps gemini_webapi as MCP tools (Streamable HTTP, X-API-Key auth)."""
 import asyncio, hmac, json, os, uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from curl_cffi.requests import Cookies
 from gemini_webapi import GeminiClient
 from gemini_webapi.components.research_mixin import _has_report
 
@@ -13,6 +15,7 @@ KEY_FILE = Path(os.getenv("API_KEY_FILE", "/data/api_key"))
 HOST = os.getenv("BIND_HOST", "127.0.0.1")
 PORT = int(os.getenv("BIND_PORT", "8444"))
 CERT, KEY = os.getenv("TLS_CERT", ""), os.getenv("TLS_KEY", "")
+MEDIA_DIR = Path(os.getenv("GEMINI_MEDIA_DIR", "/data/media"))
 
 mcp = FastMCP("gemini-web", host=HOST, port=PORT,
               transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
@@ -36,16 +39,33 @@ FULL_COOKIE_FILE = Path(os.getenv("GEMINI_FULL_COOKIE_FILE", "/data/cookies/cook
 
 
 def _read_all_cookies():
-    # Full browser export (list of {name, value, ...}). This account's session is only
-    # recognised by Google when the wider cookie set is sent, not just the two PSID cookies.
+    """Domain-accurate jar from the full browser export (list of {name, value, domain, ...}).
+
+    This account's session is only recognised by Google when the whole signed-in set is sent, not just
+    the two PSID cookies (and host-only cookies such as OSID must keep their domain). Rotated values
+    saved by the previous library (legacy .cached_cookies_*.json in the cookie dir) are overlaid so a
+    restart does not fall back to the stale exported PSIDTS; the new library keeps its own cache after that.
+    """
+    jar = Cookies()
     try:
         items = json.loads(FULL_COOKIE_FILE.read_text())
-        return {c["name"]: c["value"] for c in items if isinstance(c, dict) and c.get("name") and c.get("value")}
-    except (OSError, ValueError, AttributeError):
-        return {}
+        for c in items:
+            if isinstance(c, dict) and c.get("name") and c.get("value"):
+                jar.set(c["name"], c["value"], domain=c.get("domain") or ".google.com",
+                        path=c.get("path") or "/", secure=bool(c.get("secure", True)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return jar
+    for f in sorted(FULL_COOKIE_FILE.parent.glob(".cached_cookies_*.json"), key=lambda p: p.stat().st_mtime):
+        try:
+            for c in json.loads(f.read_text()):
+                if isinstance(c, dict) and c.get("name") and c.get("value") and "google.com" in str(c.get("domain", "")):
+                    jar.set(c["name"], c["value"], domain=c["domain"], path=c.get("path") or "/", secure=True)
+        except (OSError, ValueError, TypeError):
+            pass
+    return jar
 
 
-INIT_GUARD = 45          # gemini_webapi 2.1.1 deadlocks (never raises) when Google answers 401 during init
+INIT_GUARD = 120         # safety net: init also starts the BotGuard sidecar (Chromium), so allow longer than 2.1.1's 45s
 RETRY_AUTH_AFTER = 300   # seconds before a guest-fallback client retries real cookies
 _mode = "none"           # authenticated | no_cookies_guest | guest_fallback | none
 _last_auth_try = 0.0
@@ -60,12 +80,18 @@ async def _try_init(psid, psidts):
     if guest:
         os.environ["GEMINI_COOKIE_PATH"] = "/tmp/gemini_guest_cache"
     try:
-        c = GeminiClient(psid, psidts)
+        # PR #387 library: cookies= takes the full signed-in set (dict / Cookie header); two cookies alone => guest.
         if psid:
-            all_cookies = _read_all_cookies()
-            if all_cookies:
-                c.cookies = all_cookies
-        await asyncio.wait_for(c.init(timeout=300, auto_refresh=not guest), INIT_GUARD)
+            cookies = _read_all_cookies()
+            if not cookies.get("__Secure-1PSID", domain=".google.com"):   # no full export: two-cookie fallback
+                cookies.set("__Secure-1PSID", psid, domain=".google.com", secure=True)
+                if psidts:
+                    cookies.set("__Secure-1PSIDTS", psidts, domain=".google.com", secure=True)
+            c = GeminiClient(cookies=cookies)
+        else:
+            c = GeminiClient()
+        # language="en" keeps model names stable (account language would localise them)
+        await asyncio.wait_for(c.init(timeout=300, auto_refresh=not guest, language="en"), INIT_GUARD)
         return c
     finally:
         if AUTH_CACHE:
@@ -107,8 +133,49 @@ async def get_client() -> GeminiClient:
         return _client
 
 
+def _thinking(extended: bool):
+    # PR #387 dropped the extended_thinking flag; the equivalent is thinking_level="high".
+    return "high" if extended else None
+
+
 def _err(e: Exception) -> dict:
     return {"error": f"{type(e).__name__}: {str(e)[:500]}"}
+
+
+def _media_items(o) -> list:
+    """ModelOutput -> [(item_dict, object)]; item = {type: image|video|audio, url, title}."""
+    cand = o.candidates[o.chosen]
+    out = []
+    for im in cand.images:
+        out.append(({"type": "image", "url": im.url, "title": getattr(im, "title", None)}, im))
+    for v in cand.generated_videos:
+        out.append(({"type": "video", "url": v.url, "title": getattr(v, "title", None)}, v))
+    for m in cand.generated_media:
+        out.append(({"type": "audio", "url": m.mp3_url or m.url, "title": getattr(m, "title", None)}, m))
+    return out
+
+
+async def _media_result(o, save_media: bool) -> list:
+    pairs = _media_items(o)
+    if save_media and pairs:
+        d = MEDIA_DIR / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for item, obj in pairs:
+            try:
+                if item["type"] == "audio":
+                    r = await obj.save(path=str(d), download_type="audio")
+                    item["saved_path"] = r.get("audio")
+                elif item["type"] == "video":
+                    item["saved_path"] = (await obj.save(path=str(d))).get("video")
+                else:
+                    item["saved_path"] = await obj.save(path=str(d))
+                if not item["saved_path"]:
+                    item["save_error"] = "save returned no path"
+                    item.pop("saved_path")
+            except BaseException as e:
+                if isinstance(e, asyncio.CancelledError):
+                    raise
+                item["save_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    return [i for i, _ in pairs]
 
 
 @mcp.tool()
@@ -140,12 +207,17 @@ async def gemini_models() -> dict:
 
 
 @mcp.tool()
-async def gemini_ask(prompt: str, model: str | None = None, temporary: bool = False) -> dict:
-    """One-shot question. model = name from gemini_models; temporary = not saved in Gemini history."""
+async def gemini_ask(prompt: str, model: str | None = None, temporary: bool = False,
+                     save_media: bool = False, extended_thinking: bool = False) -> dict:
+    """One-shot question. model = name from gemini_models; temporary = not saved in Gemini history.
+    Returns text, thoughts and media (list of {type: image|video|audio, url, title}; empty if none).
+    save_media=true also downloads each item to GEMINI_MEDIA_DIR/<utc-timestamp>/ and adds saved_path
+    (or save_error if that item failed)."""
     try:
         c = await get_client()
-        o = await c.generate_content(prompt, model=model, temporary=temporary)
-        return {"text": o.text, "thoughts": o.thoughts}
+        o = await c.generate_content(prompt, model=model, temporary=temporary,
+                                     thinking_level=_thinking(extended_thinking))
+        return {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
     except Exception as e:
         return _err(e)
 
@@ -163,14 +235,18 @@ async def gemini_chat_start(model: str | None = None) -> dict:
 
 
 @mcp.tool()
-async def gemini_chat_send(session_id: str, message: str, temporary: bool = False) -> dict:
-    """Send a message in a chat session started with gemini_chat_start."""
+async def gemini_chat_send(session_id: str, message: str, temporary: bool = False,
+                           save_media: bool = False, extended_thinking: bool = False) -> dict:
+    """Send a message in a chat session started with gemini_chat_start.
+    Returns text, thoughts and media (list of {type: image|video|audio, url, title}; empty if none).
+    save_media=true also downloads each item to GEMINI_MEDIA_DIR/<utc-timestamp>/ and adds saved_path
+    (or save_error if that item failed)."""
     chat = _chats.get(session_id)
     if chat is None:
         return {"error": f"unknown session_id {session_id!r} (sessions are in-memory; lost on restart)"}
     try:
-        o = await chat.send_message(message, temporary=temporary)
-        return {"text": o.text, "thoughts": o.thoughts}
+        o = await chat.send_message(message, temporary=temporary, thinking_level=_thinking(extended_thinking))
+        return {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
     except Exception as e:
         return _err(e)
 
