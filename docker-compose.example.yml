@@ -1,0 +1,19 @@
+services:
+  gemini-web-mcp:
+    build: .
+    container_name: gemini-web-mcp
+    network_mode: host          # some networks reject Docker NAT egress for this upstream
+    restart: unless-stopped
+    environment:
+      BIND_HOST: ${BIND_HOST:-127.0.0.1}
+      BIND_PORT: ${BIND_PORT:-8444}
+      GEMINI_COOKIE_FILE: /data/cookies/gemini_cookies.json
+      GEMINI_FULL_COOKIE_FILE: /data/cookies/cookies_full.json
+      GEMINI_COOKIE_PATH: /data/cookies   # library's rotated-cookie cache (needs rw)
+      API_KEY_FILE: /data/api_key
+      TLS_CERT: ${TLS_CERT:-}
+      TLS_KEY: ${TLS_KEY:-}
+    volumes:
+      - ./cookies:/data/cookies
+      - ./certs:/data/certs:ro
+      - ./api_key:/data/api_key:ro

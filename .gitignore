@@ -1,0 +1,8 @@
+# Secrets and runtime state: never commit these
+cookies/
+certs/
+api_key
+.env
+.cached_cookies_*.json
+__pycache__/
+*.pyc
