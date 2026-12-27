@@ -1,5 +1,5 @@
 """Gemini web MCP server: wraps gemini_webapi as MCP tools (Streamable HTTP, X-API-Key auth)."""
-import asyncio, hmac, io, json, logging, os, re, uuid
+import asyncio, errno, hmac, io, json, logging, os, re, stat, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -290,15 +290,35 @@ def _tool_kw(tool, image_options, video_options, music_options):
     return kw, None
 
 
+def _read_rooted(root: Path, rel_parts: list[str]) -> bytes:
+    """Read root/<rel_parts> through directory descriptors: every component is opened with O_NOFOLLOW relative to
+    its already-open parent, so no symlink swap between check and read can escape root (ELOOP/ENOTDIR on a symlink)."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in rel_parts[:-1]:
+            nfd = os.open(part, flags | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        ffd = os.open(rel_parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(ffd, "rb") as fh:        # takes ownership of ffd
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise IsADirectoryError("not a regular file")
+        return fh.read()
+
+
 def _check_files(files):
     """Validate attachment paths and capture their content. Returns (list_of_BytesIO_or_None, error_or_None).
-    Each path must be absolute, resolve (symlinks followed) inside FILES_DIR, and be a readable regular file.
-    The file is read once, from the resolved path, and the library gets that BytesIO (named after the resolved
-    file) instead of the path, so a later symlink retarget cannot change what is uploaded.
+    Each path must be absolute, inside FILES_DIR, and a readable regular file. Symlinks are rejected in any
+    component: the file is read through O_NOFOLLOW descriptors rooted at FILES_DIR (no check-then-reopen race),
+    and the library gets that BytesIO (named after the file) instead of the path.
     The directory restriction keeps /data (cookies, api_key, TLS key) unreachable through this parameter."""
     if not files:
         return None, None
     root = FILES_DIR.resolve()
+    lex_roots = [Path(os.path.normpath(FILES_DIR)), root]
     out = []
     for f in files:
         try:
@@ -314,8 +334,18 @@ def _check_files(files):
                 return None, f"bad file path {f!r}: not a regular file"
             if not os.access(r, os.R_OK):
                 return None, f"bad file path {f!r}: not readable by the server process"
-            b = io.BytesIO(r.read_bytes())
-            b.name = r.name
+            lex = Path(os.path.normpath(f))
+            rel = next((lex.relative_to(lr) for lr in lex_roots if lr in lex.parents), None)
+            if rel is None:
+                return None, f"bad file path {f!r}: outside the files directory {FILES_DIR}"
+            try:
+                data = _read_rooted(root, list(rel.parts))
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return None, f"bad file path {f!r}: symlinks are not allowed; attachments must be real files inside {FILES_DIR}"
+                raise
+            b = io.BytesIO(data)
+            b.name = rel.name
             out.append(b)
         except (OSError, ValueError, TypeError) as e:
             return None, f"bad file path {f!r}: {type(e).__name__}: {str(e)[:200]}"
@@ -552,9 +582,15 @@ async def gemini_chat_resume(chat_id: str, model: str | None = None) -> dict:
         if last is None:
             return {"error": f"chat {cid!r} has no model turn to continue from"}
         mo = last.model_output
-        chat = c.start_chat(model=model, cid=cid, rid=mo.metadata[1], rcid=mo.candidates[mo.chosen].rcid)
         sid = uuid.uuid4().hex[:12]
-        _chats[sid] = chat
+        # one canonical chat object per conversation: aliases of the same cid share rid/rcid state
+        existing = next((s for s, ch in _chats.items() if getattr(ch, "cid", None) == cid), None)
+        if existing is not None:
+            _chats[sid] = _chats[existing]
+            if existing in _chat_levels:
+                _chat_levels[sid] = _chat_levels[existing]
+        else:
+            _chats[sid] = c.start_chat(model=model, cid=cid, rid=mo.metadata[1], rcid=mo.candidates[mo.chosen].rcid)
         return {"session_id": sid, "chat_id": cid, "turns_loaded": len(h.turns),
                 "last_model_text": last.text[:300]}
     except Exception as e:
