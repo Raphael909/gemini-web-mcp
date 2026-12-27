@@ -1,5 +1,5 @@
 """Gemini web MCP server: wraps gemini_webapi as MCP tools (Streamable HTTP, X-API-Key auth)."""
-import asyncio, hmac, json, logging, os, re, uuid
+import asyncio, errno, hmac, io, json, logging, os, re, stat, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +32,18 @@ _lock = asyncio.Lock()
 _chats: dict = {}
 _chat_levels: dict = {}  # session_id -> default thinking level set at gemini_chat_start
 _research: dict = {}  # research_id (= Gemini chat id) -> plan info
+_send_locks: dict = {}  # chat cid (or id(chat) before the first send assigns one) -> asyncio.Lock
+
+
+def _send_lock(chat) -> asyncio.Lock:
+    """Per-conversation send lock, created on demand. Keyed by the chat's cid so every session alias of one
+    conversation (e.g. several gemini_chat_resume of the same chat) shares it; a brand-new chat with no cid yet
+    is keyed by the chat object."""
+    key = getattr(chat, "cid", None) or id(chat)
+    lock = _send_locks.get(key)
+    if lock is None:
+        lock = _send_locks[key] = asyncio.Lock()
+    return lock
 
 
 def _read_cookies():
@@ -169,19 +181,33 @@ def _turn_rcid(turn):
         return None, None
 
 
-def _adopt(chat, mo, rcid):
-    """Update ChatSession state from the recovered turn (same fields gemini_chat_resume sets: rid=metadata[1], rcid)."""
+def _adopt(chat, mo, rcid, temporary=False):
+    """Update ChatSession state from the recovered turn: the fields gemini_chat_resume sets (rid=metadata[1], rcid)
+    plus the completed-turn state the library sets itself (last_output, _temporary, _turn_index + 1)."""
+    try:
+        chat.last_output = mo   # library __setattr__ also syncs metadata/rcid; rid/rcid are set explicitly below
+    except Exception as ex:
+        log.info("could not set last_output after recovery: %s", ex)
     try:
         chat.rcid = rcid
         if getattr(mo, "metadata", None) and len(mo.metadata) > 1:
             chat.rid = mo.metadata[1]
     except Exception as ex:
         log.info("could not update chat state after recovery: %s", ex)
+    try:
+        chat._temporary = temporary
+    except Exception as ex:
+        log.info("could not set _temporary after recovery: %s", ex)
+    try:
+        chat._turn_index = (getattr(chat, "_turn_index", 0) or 0) + 1
+    except Exception as ex:
+        log.info("could not advance _turn_index after recovery: %s", ex)
 
 
-async def _recover_turn(client, chat, start_rcid):
+async def _recover_turn(client, chat, start_rcid, temporary=False):
     """Poll read_chat after a stream-ended error; return the recovered ModelOutput or None.
-    Accepts only the newest model turn, and only if its rcid differs from start_rcid."""
+    Accepts only the newest model turn, and only if its rcid differs from start_rcid.
+    The whole recovery (sleeps and each read_chat) is bounded by RECOVER_TOTAL."""
     cid = chat.cid
     log.info("processSession stream ended early (chat cid=%s, start_rcid=%s); starting recovery polling "
              "via read_chat every %ss for up to %ss", cid, start_rcid, RECOVER_INTERVAL, RECOVER_TOTAL)
@@ -189,12 +215,18 @@ async def _recover_turn(client, chat, start_rcid):
     deadline = loop.time() + RECOVER_TOTAL
     attempt = 0
     while True:
-        await asyncio.sleep(RECOVER_INTERVAL)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(RECOVER_INTERVAL, remaining))
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
         attempt += 1
         h = None
         try:
-            h = await client.read_chat(cid, limit=10)
-        except Exception as ex:
+            h = await asyncio.wait_for(client.read_chat(cid, limit=10), remaining)
+        except Exception as ex:   # includes TimeoutError from wait_for
             log.info("recovery poll %d for %s failed: %s: %s", attempt, cid, type(ex).__name__, str(ex)[:200])
         if h is not None:
             for t in list(h.turns):   # library order is newest first (README: read_chat)
@@ -202,12 +234,11 @@ async def _recover_turn(client, chat, start_rcid):
                 if mo is not None:
                     if rcid and rcid != start_rcid:
                         log.info("recovered completed turn for %s on poll %d (rcid=%s)", cid, attempt, rcid)
-                        _adopt(chat, mo, rcid)
+                        _adopt(chat, mo, rcid, temporary)
                         return mo
                     break   # newest model turn is the old one: not done yet
-        if loop.time() >= deadline:
-            log.info("recovery for %s exhausted after %d polls; re-raising original error", cid, attempt)
-            return None
+    log.info("recovery for %s exhausted after %d polls; re-raising original error", cid, attempt)
+    return None
 
 
 async def _send_with_recovery(client, chat, message, **kw):
@@ -221,7 +252,7 @@ async def _send_with_recovery(client, chat, message, **kw):
         if not getattr(chat, "cid", None):
             log.info("processSession stream ended early with no chat cid; cannot recover")
             raise
-        mo = await _recover_turn(client, chat, start_rcid)
+        mo = await _recover_turn(client, chat, start_rcid, kw.get("temporary", False))
         if mo is None:
             raise
         return mo
@@ -259,13 +290,34 @@ def _tool_kw(tool, image_options, video_options, music_options):
     return kw, None
 
 
+def _read_rooted(root: Path, rel_parts: list[str]) -> bytes:
+    """Read root/<rel_parts> through directory descriptors without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(root.anchor, flags | os.O_DIRECTORY)
+    try:
+        for part in (*root.parts[1:], *rel_parts[:-1]):
+            nfd = os.open(part, flags | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        ffd = os.open(rel_parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(ffd, "rb") as fh:        # takes ownership of ffd
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise IsADirectoryError("not a regular file")
+        return fh.read()
+
+
 def _check_files(files):
-    """Validate attachment paths. Returns (files_or_None, error_or_None); files are returned unchanged.
-    Each path must be absolute, resolve (symlinks followed) inside FILES_DIR, and be a readable regular file.
+    """Validate attachment paths and capture their content. Returns (list_of_BytesIO_or_None, error_or_None).
+    Each path must be absolute, inside FILES_DIR, and a readable regular file. Symlinks are rejected in any
+    component: the file is read through O_NOFOLLOW descriptors rooted at FILES_DIR (no check-then-reopen race),
+    and the library gets that BytesIO (named after the file) instead of the path.
     The directory restriction keeps /data (cookies, api_key, TLS key) unreachable through this parameter."""
     if not files:
         return None, None
-    root = FILES_DIR.resolve()
+    root = Path(os.path.abspath(FILES_DIR))
+    out = []
     for f in files:
         try:
             p = Path(f)
@@ -280,9 +332,22 @@ def _check_files(files):
                 return None, f"bad file path {f!r}: not a regular file"
             if not os.access(r, os.R_OK):
                 return None, f"bad file path {f!r}: not readable by the server process"
+            lex = Path(os.path.normpath(f))
+            if root not in lex.parents:
+                return None, f"bad file path {f!r}: outside the files directory {FILES_DIR}"
+            rel = lex.relative_to(root)
+            try:
+                data = _read_rooted(root, list(rel.parts))
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return None, f"bad file path {f!r}: symlinks are not allowed; attachments must be real files inside {FILES_DIR}"
+                raise
+            b = io.BytesIO(data)
+            b.name = rel.name
+            out.append(b)
         except (OSError, ValueError, TypeError) as e:
             return None, f"bad file path {f!r}: {type(e).__name__}: {str(e)[:200]}"
-    return files, None
+    return out, None
 
 
 def _err(e: Exception) -> dict:
@@ -464,7 +529,9 @@ async def gemini_chat_send(session_id: str, message: str, temporary: bool = Fals
         c = await get_client()
         eff = _thinking(extended_thinking,
                         thinking_level if thinking_level is not None else _chat_levels.get(session_id))
-        o = await _send_with_recovery(c, chat, message, temporary=temporary, files=files, thinking_level=eff, **tkw)
+        async with _send_lock(chat):   # one send (+ its recovery) at a time per conversation
+            o = await _send_with_recovery(c, chat, message, temporary=temporary, files=files,
+                                          thinking_level=eff, **tkw)
         res = {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
         if cites := _citations(o):
             res["citations"] = cites
@@ -513,9 +580,15 @@ async def gemini_chat_resume(chat_id: str, model: str | None = None) -> dict:
         if last is None:
             return {"error": f"chat {cid!r} has no model turn to continue from"}
         mo = last.model_output
-        chat = c.start_chat(model=model, cid=cid, rid=mo.metadata[1], rcid=mo.candidates[mo.chosen].rcid)
         sid = uuid.uuid4().hex[:12]
-        _chats[sid] = chat
+        # one canonical chat object per conversation: aliases of the same cid share rid/rcid state
+        existing = next((s for s, ch in _chats.items() if getattr(ch, "cid", None) == cid), None)
+        if existing is not None:
+            _chats[sid] = _chats[existing]
+            if existing in _chat_levels:
+                _chat_levels[sid] = _chat_levels[existing]
+        else:
+            _chats[sid] = c.start_chat(model=model, cid=cid, rid=mo.metadata[1], rcid=mo.candidates[mo.chosen].rcid)
         return {"session_id": sid, "chat_id": cid, "turns_loaded": len(h.turns),
                 "last_model_text": last.text[:300]}
     except Exception as e:
