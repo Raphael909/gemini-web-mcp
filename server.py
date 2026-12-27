@@ -1,5 +1,5 @@
 """Gemini web MCP server: wraps gemini_webapi as MCP tools (Streamable HTTP, X-API-Key auth)."""
-import asyncio, hmac, json, os, uuid
+import asyncio, hmac, json, logging, os, re, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from curl_cffi.requests import Cookies
 from gemini_webapi import GeminiClient
 from gemini_webapi.components.research_mixin import _has_report
+from gemini_webapi.types.thinking import resolve_thinking_level
 
 COOKIE_FILE = Path(os.getenv("GEMINI_COOKIE_FILE", "/data/cookies/gemini_cookies.json"))
 KEY_FILE = Path(os.getenv("API_KEY_FILE", "/data/api_key"))
@@ -16,6 +17,11 @@ HOST = os.getenv("BIND_HOST", "127.0.0.1")
 PORT = int(os.getenv("BIND_PORT", "8444"))
 CERT, KEY = os.getenv("TLS_CERT", ""), os.getenv("TLS_KEY", "")
 MEDIA_DIR = Path(os.getenv("GEMINI_MEDIA_DIR", "/data/media"))
+FILES_DIR = Path(os.getenv("GEMINI_FILES_DIR", "/app/files"))   # the only place attachments may be read from
+
+log = logging.getLogger("gemini-web-mcp")
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 mcp = FastMCP("gemini-web", host=HOST, port=PORT,
               transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
@@ -24,6 +30,7 @@ _client: GeminiClient | None = None
 _init_error: str | None = None
 _lock = asyncio.Lock()
 _chats: dict = {}
+_chat_levels: dict = {}  # session_id -> default thinking level set at gemini_chat_start
 _research: dict = {}  # research_id (= Gemini chat id) -> plan info
 
 
@@ -133,9 +140,149 @@ async def get_client() -> GeminiClient:
         return _client
 
 
-def _thinking(extended: bool):
-    # PR #387 dropped the extended_thinking flag; the equivalent is thinking_level="high".
+def _thinking(extended: bool, level: str | None = None):
+    """Effective thinking level. Precedence: explicit level (validated by the library's
+    resolve_thinking_level, which raises on a bad value) > extended_thinking=True -> "high" > None (library default)."""
+    if level is not None:
+        r = resolve_thinking_level(level)
+        return getattr(r, "value", r)
     return "high" if extended else None
+
+
+STREAM_END_MARK = "before the turn completed"
+RECOVER_INTERVAL = float(os.getenv("GEMINI_RECOVER_INTERVAL", "10"))
+RECOVER_TOTAL = float(os.getenv("GEMINI_RECOVER_TOTAL", "90"))
+
+
+def _is_stream_end(e: BaseException) -> bool:
+    return STREAM_END_MARK in str(e)
+
+
+def _turn_rcid(turn):
+    """(model_output, rcid) for a model turn with output, else (None, None)."""
+    mo = getattr(turn, "model_output", None)
+    if getattr(turn, "role", None) != "model" or mo is None:
+        return None, None
+    try:
+        return mo, mo.candidates[mo.chosen].rcid
+    except (AttributeError, IndexError, TypeError):
+        return None, None
+
+
+def _adopt(chat, mo, rcid):
+    """Update ChatSession state from the recovered turn (same fields gemini_chat_resume sets: rid=metadata[1], rcid)."""
+    try:
+        chat.rcid = rcid
+        if getattr(mo, "metadata", None) and len(mo.metadata) > 1:
+            chat.rid = mo.metadata[1]
+    except Exception as ex:
+        log.info("could not update chat state after recovery: %s", ex)
+
+
+async def _recover_turn(client, chat, start_rcid):
+    """Poll read_chat after a stream-ended error; return the recovered ModelOutput or None.
+    Accepts only the newest model turn, and only if its rcid differs from start_rcid."""
+    cid = chat.cid
+    log.info("processSession stream ended early (chat cid=%s, start_rcid=%s); starting recovery polling "
+             "via read_chat every %ss for up to %ss", cid, start_rcid, RECOVER_INTERVAL, RECOVER_TOTAL)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RECOVER_TOTAL
+    attempt = 0
+    while True:
+        await asyncio.sleep(RECOVER_INTERVAL)
+        attempt += 1
+        h = None
+        try:
+            h = await client.read_chat(cid, limit=10)
+        except Exception as ex:
+            log.info("recovery poll %d for %s failed: %s: %s", attempt, cid, type(ex).__name__, str(ex)[:200])
+        if h is not None:
+            for t in list(h.turns):   # library order is newest first (README: read_chat)
+                mo, rcid = _turn_rcid(t)
+                if mo is not None:
+                    if rcid and rcid != start_rcid:
+                        log.info("recovered completed turn for %s on poll %d (rcid=%s)", cid, attempt, rcid)
+                        _adopt(chat, mo, rcid)
+                        return mo
+                    break   # newest model turn is the old one: not done yet
+        if loop.time() >= deadline:
+            log.info("recovery for %s exhausted after %d polls; re-raising original error", cid, attempt)
+            return None
+
+
+async def _send_with_recovery(client, chat, message, **kw):
+    """chat.send_message, but recover a turn lost to a stream-ended APIError. Success path is untouched."""
+    start_rcid = getattr(chat, "rcid", None)
+    try:
+        return await chat.send_message(message, **kw)
+    except Exception as e:
+        if not _is_stream_end(e):
+            raise
+        if not getattr(chat, "cid", None):
+            log.info("processSession stream ended early with no chat cid; cannot recover")
+            raise
+        mo = await _recover_turn(client, chat, start_rcid)
+        if mo is None:
+            raise
+        return mo
+
+
+async def _generate_with_logging(client, prompt, **kw):
+    """generate_content; a one-shot has no cid so it cannot be recovered: log the early end, re-raise unchanged.
+    No retry for any error."""
+    try:
+        return await client.generate_content(prompt, **kw)
+    except Exception as e:
+        if _is_stream_end(e):
+            log.info("processSession stream ended early in one-shot gemini_ask (no chat cid); cannot recover")
+        raise
+
+
+TOOLS = ("image", "video", "music", "canvas", "search", "deep_research", "guided_learning")
+
+
+def _tool_kw(tool, image_options, video_options, music_options):
+    """Validate tool + options. Returns (kwargs_for_library, error_or_None). Nothing given -> {} (behaviour as before).
+    tool is checked against the library's set; option values are passed through for the library to validate
+    (a library error comes back via _err, before anything is sent)."""
+    if tool is not None and tool not in TOOLS:
+        return {}, f"invalid tool {tool!r}: must be one of {', '.join(TOOLS)}"
+    kw = {}
+    if tool is not None:
+        kw["tool"] = tool
+    for name, val, need in (("image_options", image_options, "image"), ("video_options", video_options, "video"),
+                            ("music_options", music_options, "music")):
+        if val is not None:
+            if tool != need:
+                return {}, f"{name} requires tool={need!r}"
+            kw[name] = val
+    return kw, None
+
+
+def _check_files(files):
+    """Validate attachment paths. Returns (files_or_None, error_or_None); files are returned unchanged.
+    Each path must be absolute, resolve (symlinks followed) inside FILES_DIR, and be a readable regular file.
+    The directory restriction keeps /data (cookies, api_key, TLS key) unreachable through this parameter."""
+    if not files:
+        return None, None
+    root = FILES_DIR.resolve()
+    for f in files:
+        try:
+            p = Path(f)
+            if not p.is_absolute():
+                return None, f"bad file path {f!r}: must be an absolute path under {FILES_DIR}"
+            r = p.resolve()
+            if root not in r.parents:
+                return None, f"bad file path {f!r}: outside the files directory {FILES_DIR}"
+            if not r.exists():
+                return None, f"bad file path {f!r}: does not exist"
+            if not r.is_file():
+                return None, f"bad file path {f!r}: not a regular file"
+            if not os.access(r, os.R_OK):
+                return None, f"bad file path {f!r}: not readable by the server process"
+        except (OSError, ValueError, TypeError) as e:
+            return None, f"bad file path {f!r}: {type(e).__name__}: {str(e)[:200]}"
+    return files, None
 
 
 def _err(e: Exception) -> dict:
@@ -152,6 +299,33 @@ def _media_items(o) -> list:
         out.append(({"type": "video", "url": v.url, "title": getattr(v, "title", None)}, v))
     for m in cand.generated_media:
         out.append(({"type": "audio", "url": m.mp3_url or m.url, "title": getattr(m, "title", None)}, m))
+    return out
+
+
+def _citations(o) -> list:
+    """ModelOutput.citations -> [{id, title, url, favicon}] (fields of gemini_webapi Citation; None fields omitted)."""
+    out = []
+    for c in getattr(o, "citations", None) or []:
+        item = {k: getattr(c, k, None) for k in ("id", "title", "url", "favicon")}
+        out.append({k: v for k, v in item.items() if v is not None})
+    return out
+
+
+def _canvas_artifacts(o) -> list:
+    """ModelOutput.canvas_artifacts -> list of dicts holding exactly the fields the artifact type carries (None omitted).
+    Pydantic models -> model_dump(mode="json"); dataclasses -> asdict; dicts as is; anything else -> public attributes."""
+    import dataclasses
+    out = []
+    for a in getattr(o, "canvas_artifacts", None) or []:
+        if hasattr(a, "model_dump"):
+            d = a.model_dump(mode="json")
+        elif dataclasses.is_dataclass(a) and not isinstance(a, type):
+            d = dataclasses.asdict(a)
+        elif isinstance(a, dict):
+            d = dict(a)
+        else:
+            d = {k: v for k, v in vars(a).items() if not k.startswith("_")}
+        out.append({k: v for k, v in d.items() if v is not None})
     return out
 
 
@@ -208,27 +382,52 @@ async def gemini_models() -> dict:
 
 @mcp.tool()
 async def gemini_ask(prompt: str, model: str | None = None, temporary: bool = False,
-                     save_media: bool = False, extended_thinking: bool = False) -> dict:
-    """One-shot question. model = name from gemini_models; temporary = not saved in Gemini history.
+                     save_media: bool = False, extended_thinking: bool = False,
+                     thinking_level: str | None = None, files: list[str] | None = None,
+                     tool: str | None = None, image_options: dict | None = None,
+                     video_options: dict | None = None, music_options: dict | None = None) -> dict:
+    """One-shot question.
+    tool = optional: image | video | music | canvas | search | deep_research | guided_learning (invalid -> error, nothing sent).
+    image_options / video_options / music_options = optional dict of options, only with the matching tool, e.g. image_options={"aspect_ratio": "16:9"} (library validates: unknown fields rejected, single-select enforced). model = name from gemini_models; temporary = not saved in Gemini history.
+    files = optional absolute paths of documents/images to attach (as in the Gemini web app); each must be a readable
+    file inside the server's files directory (GEMINI_FILES_DIR, default /app/files). Bad path -> error, nothing sent.
+    thinking_level = low | medium | high (wins over extended_thinking; absent: extended_thinking=true -> high, else default).
     Returns text, thoughts and media (list of {type: image|video|audio, url, title}; empty if none).
+    Also citations (list of {id, title, url, favicon} for the [cite: N] markers) only when the reply has any.
+    Also canvas_artifacts (list of dicts of the Canvas file artifacts attached to the reply) only when it has any.
     save_media=true also downloads each item to GEMINI_MEDIA_DIR/<utc-timestamp>/ and adds saved_path
     (or save_error if that item failed)."""
+    files, ferr = _check_files(files)
+    if ferr:
+        return {"error": ferr}
+    tkw, terr = _tool_kw(tool, image_options, video_options, music_options)
+    if terr:
+        return {"error": terr}
     try:
         c = await get_client()
-        o = await c.generate_content(prompt, model=model, temporary=temporary,
-                                     thinking_level=_thinking(extended_thinking))
-        return {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
+        o = await _generate_with_logging(c, prompt, model=model, temporary=temporary, files=files,
+                                         thinking_level=_thinking(extended_thinking, thinking_level), **tkw)
+        res = {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
+        if cites := _citations(o):
+            res["citations"] = cites
+        if arts := _canvas_artifacts(o):
+            res["canvas_artifacts"] = arts
+        return res
     except Exception as e:
         return _err(e)
 
 
 @mcp.tool()
-async def gemini_chat_start(model: str | None = None) -> dict:
-    """Start a multi-turn chat; returns session_id for gemini_chat_send."""
+async def gemini_chat_start(model: str | None = None, thinking_level: str | None = None) -> dict:
+    """Start a multi-turn chat; returns session_id for gemini_chat_send.
+    thinking_level = low | medium | high: session default for gemini_chat_send (overridable per send)."""
     try:
+        level = _thinking(False, thinking_level)   # validate up front
         c = await get_client()
         sid = uuid.uuid4().hex[:12]
         _chats[sid] = c.start_chat(model=model)
+        if level is not None:
+            _chat_levels[sid] = level
         return {"session_id": sid}
     except Exception as e:
         return _err(e)
@@ -236,17 +435,89 @@ async def gemini_chat_start(model: str | None = None) -> dict:
 
 @mcp.tool()
 async def gemini_chat_send(session_id: str, message: str, temporary: bool = False,
-                           save_media: bool = False, extended_thinking: bool = False) -> dict:
+                           save_media: bool = False, extended_thinking: bool = False,
+                           thinking_level: str | None = None, files: list[str] | None = None,
+                           tool: str | None = None, image_options: dict | None = None,
+                           video_options: dict | None = None, music_options: dict | None = None) -> dict:
     """Send a message in a chat session started with gemini_chat_start.
+    tool = optional: image | video | music | canvas | search | deep_research | guided_learning (invalid -> error, nothing sent).
+    image_options / video_options / music_options = optional dict of options, only with the matching tool, e.g. image_options={"aspect_ratio": "16:9"} (library validates: unknown fields rejected, single-select enforced).
+    files = optional absolute paths to attach to this message; each must be a readable file inside the server's
+    files directory (GEMINI_FILES_DIR, default /app/files). Bad path -> error, nothing sent.
+    thinking_level = low | medium | high overrides the session default. Precedence: this > session default >
+    extended_thinking=true (high) > library default.
     Returns text, thoughts and media (list of {type: image|video|audio, url, title}; empty if none).
+    Also citations (list of {id, title, url, favicon} for the [cite: N] markers) only when the reply has any.
+    Also canvas_artifacts (list of dicts of the Canvas file artifacts attached to the reply) only when it has any.
     save_media=true also downloads each item to GEMINI_MEDIA_DIR/<utc-timestamp>/ and adds saved_path
     (or save_error if that item failed)."""
     chat = _chats.get(session_id)
     if chat is None:
         return {"error": f"unknown session_id {session_id!r} (sessions are in-memory; lost on restart)"}
+    files, ferr = _check_files(files)
+    if ferr:
+        return {"error": ferr}
+    tkw, terr = _tool_kw(tool, image_options, video_options, music_options)
+    if terr:
+        return {"error": terr}
     try:
-        o = await chat.send_message(message, temporary=temporary, thinking_level=_thinking(extended_thinking))
-        return {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
+        c = await get_client()
+        eff = _thinking(extended_thinking,
+                        thinking_level if thinking_level is not None else _chat_levels.get(session_id))
+        o = await _send_with_recovery(c, chat, message, temporary=temporary, files=files, thinking_level=eff, **tkw)
+        res = {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
+        if cites := _citations(o):
+            res["citations"] = cites
+        if arts := _canvas_artifacts(o):
+            res["canvas_artifacts"] = arts
+        return res
+    except Exception as e:
+        return _err(e)
+
+
+def _chat_id(ref: str) -> str:
+    """Accept a bare id (c_xxx or xxx) or a gemini.google.com chat URL; return the 'c_...' chat id."""
+    ref = (ref or "").strip()
+    m = re.search(r"/app/([A-Za-z0-9_\-]+)", ref) if "/" in ref else None
+    cid = m.group(1) if m else ref.split("?")[0].strip("/")
+    if not cid:
+        raise ValueError("empty chat id")
+    return cid if cid.startswith("c_") else "c_" + cid
+
+
+@mcp.tool()
+async def gemini_chat_list(limit: int = 20) -> dict:
+    """List the account's recent Gemini web chats (newest first): chat_id, title (as in the web sidebar), updated (UTC ISO), pinned."""
+    try:
+        c = await get_client()
+        chats = await c.list_chats(limit=limit, refresh=True)
+        if chats is None:
+            return {"error": "library returned no chat list (no session cache / not authenticated)"}
+        return {"chats": [{"chat_id": x.cid, "title": x.title, "pinned": x.is_pinned,
+                           "updated": datetime.fromtimestamp(x.timestamp, timezone.utc).isoformat()} for x in chats]}
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def gemini_chat_resume(chat_id: str, model: str | None = None) -> dict:
+    """Join an existing Gemini web chat. chat_id = id from gemini_chat_list, or a full gemini.google.com/app/<id> URL.
+    Binds the chat to a new session_id usable with gemini_chat_send; new messages append to that same conversation."""
+    try:
+        c = await get_client()
+        cid = _chat_id(chat_id)
+        h = await c.read_chat(cid, limit=10)
+        if h is None:
+            return {"error": f"chat {cid!r} could not be read (no turns, still generating, or not found)"}
+        last = next((t for t in h.turns if t.role == "model" and t.model_output), None)
+        if last is None:
+            return {"error": f"chat {cid!r} has no model turn to continue from"}
+        mo = last.model_output
+        chat = c.start_chat(model=model, cid=cid, rid=mo.metadata[1], rcid=mo.candidates[mo.chosen].rcid)
+        sid = uuid.uuid4().hex[:12]
+        _chats[sid] = chat
+        return {"session_id": sid, "chat_id": cid, "turns_loaded": len(h.turns),
+                "last_model_text": last.text[:300]}
     except Exception as e:
         return _err(e)
 
