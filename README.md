@@ -14,8 +14,9 @@ If you already pay for a Gemini plan, the web session is a meter you are not usi
 | --- | --- |
 | `gemini_health` | Server and account state: `authenticated`, `guest_fallback`, or `no_cookies_guest`, plus the last auth error. Never returns cookie values. |
 | `gemini_models` | Models the current session actually offers, detected live from the account. |
-| `gemini_ask` | One-shot question. Optional `model`, and `temporary` to keep it out of Gemini history. |
-| `gemini_chat_start` / `gemini_chat_send` | Multi-turn chat sessions (in memory, lost on restart). |
+| `gemini_ask` | One-shot question. Optional `model`, `thinking_level` (`low`/`medium`/`high`), `files` (attachments from the server files directory), `tool` (`image`, `video`, `music`, `canvas`, `search`, `deep_research`, `guided_learning`) with its media options object, and `temporary` to keep it out of Gemini history. Results can carry media, `citations` and `canvas_artifacts` when Gemini returns them. |
+| `gemini_chat_start` / `gemini_chat_send` | Multi-turn chat sessions (in memory, lost on restart). `gemini_chat_send` takes the same `thinking_level`, `files` and `tool` options as `gemini_ask`. |
+| `gemini_chat_list` / `gemini_chat_resume` | List the account's saved chats and resume one by chat id or URL. |
 | `gemini_deep_research_start` / `gemini_deep_research_status` / `gemini_deep_research_result` | Full Deep Research runs: plan, poll, and fetch the finished report with sources. |
 
 ## Quick start
