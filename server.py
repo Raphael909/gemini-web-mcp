@@ -291,12 +291,11 @@ def _tool_kw(tool, image_options, video_options, music_options):
 
 
 def _read_rooted(root: Path, rel_parts: list[str]) -> bytes:
-    """Read root/<rel_parts> through directory descriptors: every component is opened with O_NOFOLLOW relative to
-    its already-open parent, so no symlink swap between check and read can escape root (ELOOP/ENOTDIR on a symlink)."""
+    """Read root/<rel_parts> through directory descriptors without following symlinks."""
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(root, flags | os.O_DIRECTORY)
+    fd = os.open(root.anchor, flags | os.O_DIRECTORY)
     try:
-        for part in rel_parts[:-1]:
+        for part in (*root.parts[1:], *rel_parts[:-1]):
             nfd = os.open(part, flags | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = nfd
@@ -317,8 +316,7 @@ def _check_files(files):
     The directory restriction keeps /data (cookies, api_key, TLS key) unreachable through this parameter."""
     if not files:
         return None, None
-    root = FILES_DIR.resolve()
-    lex_roots = [Path(os.path.normpath(FILES_DIR)), root]
+    root = Path(os.path.abspath(FILES_DIR))
     out = []
     for f in files:
         try:
@@ -335,9 +333,9 @@ def _check_files(files):
             if not os.access(r, os.R_OK):
                 return None, f"bad file path {f!r}: not readable by the server process"
             lex = Path(os.path.normpath(f))
-            rel = next((lex.relative_to(lr) for lr in lex_roots if lr in lex.parents), None)
-            if rel is None:
+            if root not in lex.parents:
                 return None, f"bad file path {f!r}: outside the files directory {FILES_DIR}"
+            rel = lex.relative_to(root)
             try:
                 data = _read_rooted(root, list(rel.parts))
             except OSError as e:

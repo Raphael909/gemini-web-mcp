@@ -19,6 +19,8 @@ If you already pay for a Gemini plan, the web session is a meter you are not usi
 | `gemini_chat_list` / `gemini_chat_resume` | List the account's saved chats and resume one by chat id or URL. |
 | `gemini_deep_research_start` / `gemini_deep_research_status` / `gemini_deep_research_result` | Full Deep Research runs: plan, poll, and fetch the finished report with sources. |
 
+Attachment paths must be regular files under `GEMINI_FILES_DIR` (default `/app/files`); symlinks are not allowed in any path component, including the files directory and its parents.
+
 ## Quick start
 
 You need Docker, a Gemini account, and two files that must never be committed (both are in `.gitignore`):
