@@ -93,25 +93,14 @@ _last_auth_try = 0.0
 AUTH_CACHE = os.getenv("GEMINI_COOKIE_PATH", "")
 
 
-async def _try_init(psid, psidts):
-    # Guest mode uses its own empty cache dir: the library otherwise reuses cached (rejected) cookies.
-    guest = not psid
+async def _init_obj(c, guest: bool):
+    """Run c.init() (first init or re-init of a closed client) with the server's settings, bounded by INIT_GUARD.
+    Guest mode uses its own empty cache dir: the library otherwise reuses cached (rejected) cookies."""
     if guest:
         os.environ["GEMINI_COOKIE_PATH"] = "/tmp/gemini_guest_cache"
     try:
-        # PR #387 library: cookies= takes the full signed-in set (dict / Cookie header); two cookies alone => guest.
-        if psid:
-            cookies = _read_all_cookies()
-            if not cookies.get("__Secure-1PSID", domain=".google.com"):   # no full export: two-cookie fallback
-                cookies.set("__Secure-1PSID", psid, domain=".google.com", secure=True)
-                if psidts:
-                    cookies.set("__Secure-1PSIDTS", psidts, domain=".google.com", secure=True)
-            c = GeminiClient(cookies=cookies)
-        else:
-            c = GeminiClient()
         # language="en" keeps model names stable (account language would localise them)
         await asyncio.wait_for(c.init(timeout=300, auto_refresh=not guest, language="en"), INIT_GUARD)
-        return c
     finally:
         if AUTH_CACHE:
             os.environ["GEMINI_COOKIE_PATH"] = AUTH_CACHE
@@ -119,11 +108,135 @@ async def _try_init(psid, psidts):
             os.environ.pop("GEMINI_COOKIE_PATH", None)
 
 
+async def _try_init(psid, psidts):
+    # PR #387 library: cookies= takes the full signed-in set (dict / Cookie header); two cookies alone => guest.
+    if psid:
+        cookies = _read_all_cookies()
+        if not cookies.get("__Secure-1PSID", domain=".google.com"):   # no full export: two-cookie fallback
+            cookies.set("__Secure-1PSID", psid, domain=".google.com", secure=True)
+            if psidts:
+                cookies.set("__Secure-1PSIDTS", psidts, domain=".google.com", secure=True)
+        c = GeminiClient(cookies=cookies)
+    else:
+        c = GeminiClient()
+    t0 = asyncio.get_running_loop().time()
+    await _init_obj(c, guest=not psid)
+    log.info("gemini client init took %.1fs (%s)", asyncio.get_running_loop().time() - t0,
+             "authenticated" if psid else "guest")
+    return c
+
+
+# --- client liveness / self-healing -------------------------------------------------------------------------
+# The library's @running decorator (utils/decorators.py) calls client.close() when a call's retries are exhausted
+# (e.g. a 1167 APIError after retry=5). close() sets _running=False and client=None, but the GeminiClient object
+# is still referenced here. Request paths that touch client._live_client before any @running method (file upload
+# in generate_content) then fail instantly with "client is not initialized". So liveness is read from the
+# library's real state, and a dead client is revived on the next request.
+REVIVE_COOLDOWN = float(os.getenv("GEMINI_REVIVE_COOLDOWN", "30"))   # min seconds between revive attempts
+NOT_INIT_MARK = "client is not initialized"
+_last_revive_try: float | None = None
+_last_revive_error: str | None = None
+_last_client_error: str | None = None
+_revive_count = 0
+
+
+def _client_alive(c) -> bool:
+    """True only if the library itself considers the client running and its HTTP session exists."""
+    return c is not None and bool(getattr(c, "_running", False)) and getattr(c, "client", None) is not None
+
+
+def _is_not_init(e: BaseException) -> bool:
+    return NOT_INIT_MARK in str(e)
+
+
+def _stamp(msg: str) -> str:
+    return f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {msg}"
+
+
+def _init_exc_text(e: BaseException) -> str:
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        return ("init timed out after %ds (if cookies were rejected, Google answered 401 and the library "
+                "deadlocks instead of raising)" % INIT_GUARD)
+    return f"{type(e).__name__}: {str(e)[:300]}"
+
+
+def _is_init_failure(e: BaseException) -> bool:
+    """An init failure we handle: any Exception, or a CancelledError that is really our INIT_GUARD timeout.
+    A real cancellation (and KeyboardInterrupt/SystemExit) must propagate."""
+    return isinstance(e, Exception) or (isinstance(e, asyncio.CancelledError) and isinstance(e.__cause__, TimeoutError))
+
+
+async def _swap_client(new):
+    """Install a new client: rebind every stored ChatSession that pointed at the old one, then close the old one."""
+    global _client
+    old, _client = _client, new
+    if old is not None and old is not new:
+        n = 0
+        for ch in {id(ch): ch for ch in _chats.values()}.values():
+            if getattr(ch, "geminiclient", None) is old:
+                try:
+                    ch.geminiclient = new
+                    n += 1
+                except Exception as ex:
+                    log.info("could not rebind chat to new client: %s", ex)
+        if n:
+            log.info("rebound %d chat session(s) to the new client", n)
+        try:
+            await old.close()
+        except Exception as ex:
+            log.info("closing old client failed (ignored): %s: %s", type(ex).__name__, ex)
+
+
+async def _revive_locked(now: float):
+    """Called with _lock held and _client dead. Re-init the same object; if that fails, build a new client.
+    At most one attempt per REVIVE_COOLDOWN seconds; inside the cooldown raise a clear error instead of hammering."""
+    global _last_revive_try, _last_revive_error, _init_error, _mode, _revive_count
+    if _last_revive_try is not None and now - _last_revive_try < REVIVE_COOLDOWN:
+        wait = REVIVE_COOLDOWN - (now - _last_revive_try)
+        raise RuntimeError(f"Gemini client is down and a revive was attempted {now - _last_revive_try:.0f}s ago; "
+                           f"next attempt allowed in {wait:.0f}s. Last revive error: {_last_revive_error}")
+    _last_revive_try = now
+    guest = _mode != "authenticated"
+    log.warning("gemini client is not running (mode=%s); reviving: re-init of the same client object", _mode)
+    t0 = asyncio.get_running_loop().time()
+    try:
+        await _init_obj(_client, guest=guest)
+        if not _client_alive(_client):
+            raise RuntimeError("re-init returned but the client is still not running")
+        log.info("gemini client revived by re-init in %.1fs", asyncio.get_running_loop().time() - t0)
+        _last_revive_error, _revive_count = None, _revive_count + 1
+        return _client
+    except BaseException as e:
+        if not _is_init_failure(e):
+            raise
+        first = _init_exc_text(e)
+        log.warning("re-init of the same client failed: %s; building a new client", first)
+    psid, psidts = (None, None) if guest else _read_cookies()
+    try:
+        c = await _try_init(psid, psidts)
+    except BaseException as e:
+        if not _is_init_failure(e):
+            raise
+        _last_revive_error = _stamp(f"re-init: {first}; new client: {_init_exc_text(e)}")
+        _init_error = _last_revive_error
+        log.error("gemini client revive failed: %s", _last_revive_error)
+        raise RuntimeError(f"Gemini client is down and could not be revived: {_last_revive_error}") from None
+    await _swap_client(c)
+    if psid:
+        _mode = "authenticated"
+    _last_revive_error, _revive_count = None, _revive_count + 1
+    log.info("gemini client revived with a new client object in %.1fs", asyncio.get_running_loop().time() - t0)
+    return c
+
+
 async def get_client() -> GeminiClient:
-    """Lazy init. Starts without cookies; falls back to guest if cookies are rejected; retries later."""
+    """Lazy init. Starts without cookies; falls back to guest if cookies are rejected; retries later.
+    A client the library has closed (not running) is revived here, under the revive cooldown."""
     global _client, _init_error, _mode, _last_auth_try
     async with _lock:
         now = asyncio.get_running_loop().time()
+        if _client is not None and not _client_alive(_client):
+            return await _revive_locked(now)
         if _client is not None and not (_mode == "guest_fallback" and now - _last_auth_try > RETRY_AUTH_AFTER):
             return _client
         psid, psidts = _read_cookies()
@@ -131,25 +244,63 @@ async def get_client() -> GeminiClient:
             _last_auth_try = now
             try:
                 c = await _try_init(psid, psidts)
-                if _client is not None:
-                    await _client.close()
-                _client, _mode, _init_error = c, "authenticated", None
+                await _swap_client(c)
+                _mode, _init_error = "authenticated", None
                 return c
             except BaseException as e:
-                if isinstance(e, asyncio.CancelledError) and not isinstance(e.__cause__, TimeoutError):
+                if not _is_init_failure(e):
                     raise
-                _init_error = ("cookies rejected: init timed out after %ds (Google answered 401; "
-                               "library deadlocks instead of raising)" % INIT_GUARD
-                               if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else f"{type(e).__name__}: {e}")
+                _init_error = "cookies rejected: " + _init_exc_text(e)
             if _client is not None:   # keep serving the existing guest client
                 return _client
         try:
-            _client = await _try_init(None, None)
+            c = await _try_init(None, None)
         except Exception as e:
             _init_error = f"{type(e).__name__}: {e}"
             raise
+        await _swap_client(c)
         _mode = "guest_fallback" if psid else "no_cookies_guest"
         return _client
+
+
+def _note_client_error(e: BaseException):
+    """Remember the last request failure (for gemini_health). Validation errors are not client errors."""
+    global _last_client_error
+    if isinstance(e, (ValueError, AssertionError, KeyError)) and not _is_not_init(e):
+        return
+    _last_client_error = _stamp(f"{type(e).__name__}: {str(e)[:300]}")
+
+
+def _snapshot_files(files):
+    """(name, bytes) pairs taken before the first attempt: the library closes the BytesIO objects it uploads."""
+    return [(getattr(b, "name", "file"), b.getvalue()) for b in files] if files else None
+
+
+def _fresh_files(snap):
+    if not snap:
+        return None
+    out = []
+    for name, data in snap:
+        b = io.BytesIO(data)
+        b.name = name
+        out.append(b)
+    return out
+
+
+async def _with_revive_retry(call, files):
+    """Run call(client, files). If it fails with the library's "client is not initialized" error (the client was
+    closed between get_client() and use), revive via get_client() and retry exactly once with fresh attachments."""
+    snap = _snapshot_files(files)
+    c = await get_client()
+    try:
+        return await call(c, _fresh_files(snap))
+    except Exception as e:
+        if not _is_not_init(e):
+            raise
+        log.warning("request hit a closed client (%s); reviving and retrying once", str(e)[:200])
+        _note_client_error(e)
+    c = await get_client()
+    return await call(c, _fresh_files(snap))
 
 
 def _thinking(extended: bool, level: str | None = None):
@@ -291,11 +442,12 @@ def _tool_kw(tool, image_options, video_options, music_options):
 
 
 def _read_rooted(root: Path, rel_parts: list[str]) -> bytes:
-    """Read root/<rel_parts> through directory descriptors without following symlinks."""
+    """Read root/<rel_parts> through directory descriptors: every component is opened with O_NOFOLLOW relative to
+    its already-open parent, so no symlink swap between check and read can escape root (ELOOP/ENOTDIR on a symlink)."""
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(root.anchor, flags | os.O_DIRECTORY)
+    fd = os.open(root, flags | os.O_DIRECTORY)
     try:
-        for part in (*root.parts[1:], *rel_parts[:-1]):
+        for part in rel_parts[:-1]:
             nfd = os.open(part, flags | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = nfd
@@ -316,7 +468,8 @@ def _check_files(files):
     The directory restriction keeps /data (cookies, api_key, TLS key) unreachable through this parameter."""
     if not files:
         return None, None
-    root = Path(os.path.abspath(FILES_DIR))
+    root = FILES_DIR.resolve()
+    lex_roots = [Path(os.path.normpath(FILES_DIR)), root]
     out = []
     for f in files:
         try:
@@ -333,9 +486,9 @@ def _check_files(files):
             if not os.access(r, os.R_OK):
                 return None, f"bad file path {f!r}: not readable by the server process"
             lex = Path(os.path.normpath(f))
-            if root not in lex.parents:
+            rel = next((lex.relative_to(lr) for lr in lex_roots if lr in lex.parents), None)
+            if rel is None:
                 return None, f"bad file path {f!r}: outside the files directory {FILES_DIR}"
-            rel = lex.relative_to(root)
             try:
                 data = _read_rooted(root, list(rel.parts))
             except OSError as e:
@@ -423,12 +576,19 @@ async def gemini_health() -> dict:
     psid, _ = _read_cookies()
     out = {"server": "ok", "cookie_file_present": COOKIE_FILE.exists(), "cookies_loaded": bool(psid)}
     try:
-        c = await get_client()
-        out.update(mode=_mode, client_initialised=True, cookie_source=c._cookie_source,
-                   account_status=c.account_status.name)
+        c = await get_client()   # revives a closed client (subject to the revive cooldown)
+        alive = _client_alive(c)  # the library's own state, not "we hold an object"
+        out.update(mode=_mode if alive else "none", client_initialised=alive,
+                   cookie_source=getattr(c, "_cookie_source", None),
+                   account_status=getattr(getattr(c, "account_status", None), "name", None))
+        if not alive:
+            out["error"] = "client object exists but the library reports it is not running"
     except Exception as e:
         out.update(mode="none", client_initialised=False, error=_err(e)["error"])
     out["last_auth_error"] = _init_error
+    out["last_client_error"] = _last_client_error
+    out["last_revive_error"] = _last_revive_error
+    out["revives"] = _revive_count
     return out
 
 
@@ -469,9 +629,12 @@ async def gemini_ask(prompt: str, model: str | None = None, temporary: bool = Fa
     if terr:
         return {"error": terr}
     try:
-        c = await get_client()
-        o = await _generate_with_logging(c, prompt, model=model, temporary=temporary, files=files,
-                                         thinking_level=_thinking(extended_thinking, thinking_level), **tkw)
+        level = _thinking(extended_thinking, thinking_level)
+
+        async def call(c, fs):
+            return await _generate_with_logging(c, prompt, model=model, temporary=temporary, files=fs,
+                                                thinking_level=level, **tkw)
+        o = await _with_revive_retry(call, files)
         res = {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
         if cites := _citations(o):
             res["citations"] = cites
@@ -479,6 +642,7 @@ async def gemini_ask(prompt: str, model: str | None = None, temporary: bool = Fa
             res["canvas_artifacts"] = arts
         return res
     except Exception as e:
+        _note_client_error(e)
         return _err(e)
 
 
@@ -526,12 +690,17 @@ async def gemini_chat_send(session_id: str, message: str, temporary: bool = Fals
     if terr:
         return {"error": terr}
     try:
-        c = await get_client()
         eff = _thinking(extended_thinking,
                         thinking_level if thinking_level is not None else _chat_levels.get(session_id))
-        async with _send_lock(chat):   # one send (+ its recovery) at a time per conversation
-            o = await _send_with_recovery(c, chat, message, temporary=temporary, files=files,
-                                          thinking_level=eff, **tkw)
+
+        async def call(c, fs):
+            # a revive that built a new client rebinds stored chats; make sure this one points at c
+            if getattr(chat, "geminiclient", c) is not c:
+                chat.geminiclient = c
+            return await _send_with_recovery(c, chat, message, temporary=temporary, files=fs,
+                                             thinking_level=eff, **tkw)
+        async with _send_lock(chat):   # one send (+ its recovery and single revive retry) at a time per conversation
+            o = await _with_revive_retry(call, files)
         res = {"text": o.text, "thoughts": o.thoughts, "media": await _media_result(o, save_media)}
         if cites := _citations(o):
             res["citations"] = cites
@@ -539,6 +708,7 @@ async def gemini_chat_send(session_id: str, message: str, temporary: bool = Fals
             res["canvas_artifacts"] = arts
         return res
     except Exception as e:
+        _note_client_error(e)
         return _err(e)
 
 
