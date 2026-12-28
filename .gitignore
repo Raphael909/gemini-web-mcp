@@ -6,3 +6,8 @@ api_key
 .cached_cookies_*.json
 __pycache__/
 *.pyc
+
+# Internal work files: never commit these (public repo)
+*_BRIEF.md
+*_ADDENDUM.md
+REPORT_*.md
